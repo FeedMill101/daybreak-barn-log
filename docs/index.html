@@ -99,6 +99,8 @@ textarea.in { min-height: 46px; resize: vertical; }
 .seg button.on.g { background: var(--good); } .seg button.on.w { background: var(--orange); color: #2b1a00; } .seg button.on.b { background: var(--bad); }
 .tog { border: 1.5px solid var(--line); background: #fff; border-radius: 10px; padding: 10px 12px; min-height: 44px; font-weight: 600; font-size: .9rem; color: var(--ink); text-align: left; display: flex; gap: 8px; align-items: center; }
 .tog i { width: 20px; height: 20px; border-radius: 6px; border: 2px solid var(--line); flex: 0 0 auto; display: inline-block; }
+.tog.task { width: 100%; align-items: flex-start; } .tog.task b { display: block; font-weight: 600; } .tog.task small { display: block; font-weight: 500; font-size: .78rem; color: var(--mute); margin-top: 2px; } .tog.task .grow { flex: 1 1 auto; min-width: 0; }
+.tog.due { border-color: var(--warn); background: var(--warn-bg); } .tog.due small { color: var(--warn); }
 .tog.on { border-color: var(--good); background: var(--good-bg); } .tog.on i { background: var(--good); border-color: var(--good); }
 .calc { background: #eef6f8; border-radius: 10px; padding: 8px 10px; font-size: .9rem; color: var(--slate); display: flex; gap: 6px 14px; flex-wrap: wrap; }
 .calc b { font-variant-numeric: tabular-nums; }
@@ -154,6 +156,8 @@ td.wrap { white-space: normal; min-width: 160px; }
   .rpt h2 { break-after: avoid; } tr { break-inside: avoid; } .pb { break-before: page; }
 }
 
+.rpt th { white-space: normal; vertical-align: bottom; }
+
 </style>
 </head>
 <body>
@@ -171,7 +175,7 @@ var LOGO = 'data:image/webp;base64,UklGRtYOAABXRUJQVlA4WAoAAAAwAAAAxwAARQAASUNDU
 
 </script>
 <script>
-/* Daybreak Barn Log - calculation engine. VERSION MARKER: ENGINE 1.3.0
+/* Daybreak Barn Log - calculation engine. VERSION MARKER: ENGINE 1.4.0
    Pure functions only: no DOM, no storage, no clock. Shared by the app and the tests.
    Rule carried through every function: blank is never zero. A missing reading,
    count or entry yields null, and null never enters a total or an average. */
@@ -180,7 +184,7 @@ var LOGO = 'data:image/webp;base64,UklGRtYOAABXRUJQVlA4WAoAAAAwAAAAxwAARQAASUNDU
   else root.DBE = factory();
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
-  var ENGINE_VERSION = '1.3.0';
+  var ENGINE_VERSION = '1.4.0';
 
   // ---------- dates (plain YYYY-MM-DD strings, no timezone maths)
   function pad(n) { return (n < 10 ? '0' : '') + n; }
@@ -530,6 +534,103 @@ var LOGO = 'data:image/webp;base64,UklGRtYOAABXRUJQVlA4WAoAAAAwAAAAxwAARQAASUNDU
     }
     return out;
   }
+  /* ---------- ACTIVITY LOG: jobs that come round daily, weekly, every two weeks or monthly.
+     A job is recorded as a field on an act record; a source says where to look:
+     { unit, field, num, before }. With num the job counts as done when a NUMBER is on file (the
+     ammonia reading); otherwise when the field holds 1 or the initials of who did it. before
+     (optional) limits a source to days earlier than that date - the old per-station lists count
+     only up to the day the barn lists replaced them. Several sources let one job be found under the
+     barn record and under the old records alike.
+     Returns [[date, by], ...] oldest first, one entry per day. */
+  function taskDone(db, sources) {
+    var seen = {}, out = [];
+    for (var i = 0; i < sources.length; i++) {
+      var so = sources[i], ds = db.dates('act', so.unit);
+      for (var j = 0; j < ds.length; j++) {
+        if (so.before && ds[j] >= so.before) break;
+        var d = db.get('act', so.unit, ds[j]); if (!d) continue;
+        var v = d[so.field], ok = so.num ? isNum(v) : (v === 1 || v === true || (typeof v === 'string' && v !== ''));
+        if (!ok) continue;
+        var by = typeof v === 'string' ? v : (typeof d.by === 'string' ? d.by : '');
+        if (seen[ds[j]] === undefined) { seen[ds[j]] = out.length; out.push([ds[j], by]); }
+        else if (!out[seen[ds[j]]][1] && by) out[seen[ds[j]]][1] = by;
+      }
+    }
+    out.sort(function (a, b) { return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0; });
+    return out;
+  }
+  // the same day of the next month; the 31st of a short month falls on its last day
+  function nextMonthDay(date) {
+    var ym = addMonths(date.slice(0, 7), 1), dd = Math.min(parseInt(date.slice(8, 10), 10), daysInMonth(ym));
+    return ym + '-' + pad(dd);
+  }
+  var TASK_FREQ = { day: 1, week: 7, fortnight: 14 };
+  /* When a job done on `last` is next due: the next day, 7 days on, 14 days on, or the same day of
+     the next month. It runs from the day the job was LAST DONE, so doing it early or late moves the
+     next date with it. asneeded jobs are never due. */
+  function taskNext(freq, last) {
+    if (freq === 'asneeded') return null;
+    if (freq === 'month') return nextMonthDay(last);
+    return addDays(last, TASK_FREQ[freq]);
+  }
+  /* The day a job's clock runs from. start (optional) = the day this list and its frequencies came
+     into use: a job never done, or last done before start, is counted from start itself, so nothing
+     is due or late on account of days before the list existed. Without start a job never done has
+     no clock. ONE rule, used by the screen (taskStatus) and by the monthly record (taskPeriod). */
+  function taskAnchor(last, start) { return (last && (!start || last >= start)) ? last : (start || null); }
+  /* Where one job stands on one day. done = [[date, by]] from taskDone. state:
+     'done'  recorded on this day
+     'ok'    not due yet (last may be null: never done, still inside its first allowance)
+     'due'   due today or overdue (overdue = days past the due date)
+     'none'  an as-needed job not recorded today - never counted against anyone
+     A daily job is simply done or due. */
+  function taskStatus(freq, done, date, start) {
+    var last = null, by = '', today = false;
+    for (var i = done.length - 1; i >= 0; i--) if (done[i][0] <= date) { last = done[i][0]; by = done[i][1]; today = last === date; break; }
+    var out = { state: '', done: today, last: last, by: by, next: null, overdue: 0 };
+    if (freq === 'asneeded') { out.state = today ? 'done' : 'none'; return out; }
+    if (freq === 'day') { out.state = today ? 'done' : 'due'; out.next = today ? addDays(date, 1) : date; return out; }
+    var an = taskAnchor(last, start);
+    out.next = an ? taskNext(freq, an) : null;
+    if (today) out.state = 'done';
+    else if (!out.next) out.state = 'due';
+    else if (date >= out.next) { out.state = 'due'; out.overdue = toDays(date) - toDays(out.next); }
+    else out.state = 'ok';
+    return out;
+  }
+  /* One job over a period [from, to] for the monthly record. dates = the days it was done in the
+     period. Daily jobs: of = days it was expected (expected(date) may rule days out, e.g. an empty
+     barn) and missed = the expected days without it. Jobs that come round: the run of days without
+     the job is measured from its anchor (taskAnchor of the last time done before the period)
+     through each time it was done to the last day of the period. maxGap = the longest such run in
+     days; late = some run went past its due date (taskNext), the same test the screen uses for
+     OVERDUE; next = when it is due after the last time in or before the period. */
+  function taskPeriod(freq, done, from, to, expected, start) {
+    var out = { dates: [], by: [], of: null, missed: [], maxGap: null, late: false, before: null, next: null };
+    if (from > to) return out;
+    var inP = {}, i;
+    for (i = 0; i < done.length; i++) {
+      if (done[i][0] < from) out.before = done[i][0];
+      else if (done[i][0] <= to) { out.dates.push(done[i][0]); out.by.push(done[i][1]); inP[done[i][0]] = true; }
+    }
+    if (freq === 'asneeded') return out;
+    if (freq === 'day') {
+      out.of = 0;
+      for (var d = from; d <= to; d = addDays(d, 1)) {
+        if (expected && !expected(d) && !inP[d]) continue;
+        out.of++; if (!inP[d]) out.missed.push(d);
+      }
+      return out;
+    }
+    var prev = taskAnchor(out.before, start) || from, gap = 0, stops = out.dates.concat([to]);
+    for (i = 0; i < stops.length; i++) {
+      if (stops[i] > taskNext(freq, prev)) out.late = true;
+      gap = Math.max(gap, toDays(stops[i]) - toDays(prev));
+      if (i < out.dates.length) prev = stops[i];
+    }
+    out.maxGap = gap; out.next = taskNext(freq, prev);
+    return out;
+  }
   function chkMonth(db, station, ym) {
     var ds = monthDates(ym), t = { am: 0, pm: 0, issues: 0, tSum: 0, tN: 0, tMin: null, tMax: null, wild: 0, leakDays: 0, minMaxDays: 0, flyChecks: 0, auditDays: 0 };
     for (var i = 0; i < ds.length; i++) {
@@ -616,7 +717,8 @@ var LOGO = 'data:image/webp;base64,UklGRtYOAABXRUJQVlA4WAoAAAAwAAAAxwAARQAASUNDU
     deaths: deaths, ledger: ledger, countAt: countAt, countStart: countStart, birdsOf: birdsOf, mortMonth: mortMonth,
     waterDay: waterDay, waterMonth: waterMonth, waterGuard: waterGuard,
     feedDay: feedDay, feedMonth: feedMonth, eggDay: eggDay, eggMonth: eggMonth, eggScope: eggScope, eggScopeMonth: eggScopeMonth, stdAt: stdAt, chkAudit: chkAudit, feedPerDozen: feedPerDozen,
-    chkSlot: chkSlot, chkMonth: chkMonth, roundSlot: roundSlot, mortSlot: mortSlot, timeOdd: timeOdd, roundsMonth: roundsMonth, ageWeeks: ageWeeks, merge: merge
+    chkSlot: chkSlot, chkMonth: chkMonth, roundSlot: roundSlot, mortSlot: mortSlot, timeOdd: timeOdd, roundsMonth: roundsMonth, ageWeeks: ageWeeks, merge: merge,
+    taskDone: taskDone, taskNext: taskNext, taskAnchor: taskAnchor, taskStatus: taskStatus, taskPeriod: taskPeriod, TASK_FREQ: TASK_FREQ
   };
 });
 
@@ -634,9 +736,9 @@ var STANDARDS = {
   'brown-free': { name: 'Lohmann Brown-Lite, free run', from: 19, v: [9.3,36.7,54.7,72.2,82.6,88.2,91.4,93.2,94.3,94.9,95.2,95.4,95.6,95.7,95.8,95.8,95.7,95.6,95.4,95.2,95.1,94.9,94.7,94.5,94.3,94.1,93.8,93.6,93.3,93,92.7,92.3,92,91.7,91.3,91,90.6,90.2,89.9,89.5,89.1,88.8,88.4,88,87.6,87.2,86.8,86.5,86.1,85.6,85.2,84.7,84.3,83.7,83.2,82.7,82.2,81.7,81.1,80.6,80,79.5,78.9,78.3,77.8,77.2,76.6,76,75.3,74.7,74.1,73.5] }
 };
 
-/* Daybreak Barn Log - app core. VERSION MARKER: APP 1.4.0 */
+/* Daybreak Barn Log - app core. VERSION MARKER: APP 1.5.0 */
 'use strict';
-var APP_VERSION = '1.4.0';
+var APP_VERSION = '1.5.0';
 /* The farm's sync address is built into the page so a new device needs only the farm passcode.
    The address is not a secret: every request is refused without the passcode. Blank in the review copy. */
 var DEFAULT_SYNC = window.DBK_PREVIEW ? '' : 'https://script.google.com/macros/s/AKfycby3MTW2ugZWMLiCpNJP7MSeAucAUVM0fhbGA-8wstCgb4F9JDouriE3Fhl2VRmRlec/exec';
@@ -681,7 +783,47 @@ var CFG = {
   seasons: {
     winter: { name: 'Winter', months: [11, 12, 1, 2], tasks: [['w1', 'Clean escalator and trays'], ['w2', 'Clean and lubricate chain'], ['w3', 'Fill feeder corners with vegetable oil'], ['w4', 'Clean and scrape under rod conveyor and hallway'], ['w5', 'Check manure (flies)'], ['w6', 'Change footbath (warm water and iodine)'], ['w7', 'Sweep floor inside barn']] },
     summer: { name: 'Summer', months: [3, 4, 5, 6, 7, 8, 9, 10], tasks: [['s1', 'Clean manure curtains'], ['s2', 'Scrape beams'], ['s3', 'Blow down and sweep barns'], ['s4', 'Inspect fly lights and clean hallway'], ['s5', 'Check manure (flies)'], ['s6', 'Check ventilation fans']] }
-  }
+  },
+  /* ACTIVITY LOG from actFrom on (farm manager's list, 28 Dec 2026). One list per BARN, ticked once
+     for the barn, not once per line. f = how often the job comes round: day, week, fortnight (every
+     2 weeks), month, asneeded (logged when it happens, never counted as missed). barns = the barns
+     the job belongs to (absent = every barn); farm = one job for the whole farm. old = the same job
+     on the seasonal per-line lists used before actFrom, so "last done" carries across the change.
+     nh3 = done by typing an ammonia reading at any station of the barn. Ids are never reused. */
+  actFrom: '2027-01-01',
+  actGroups: [['day', 'Daily'], ['week', 'Weekly'], ['fortnight', 'Every 2 weeks'], ['month', 'Monthly']],
+  tasks: [
+    { id: 'dy01', g: 'day', f: 'day', name: 'Check the barns' },
+    { id: 'dy02', g: 'day', f: 'day', name: 'Fill in the tablet information' },
+    { id: 'dy03', g: 'day', f: 'day', name: 'Sweep floor inside barn', old: ['w7'] },
+    { id: 'dy04', g: 'day', f: 'day', name: 'Clean the back - Barn 2', barns: ['B2'] },
+    { id: 'dy05', g: 'day', f: 'day', name: 'Clean & scrape under rod conveyor & hallway', old: ['w4'] },
+    { id: 'dy06', g: 'day', f: 'day', name: 'Clean escalator & trays', old: ['w1'] },
+    { id: 'dy07', g: 'day', f: 'asneeded', name: 'Scheduled maintenance' },
+    { id: 'dy08', g: 'day', f: 'asneeded', name: 'Emergency problems' },
+    { id: 'wk01', g: 'week', f: 'week', name: 'Remove the manure - Barn 1', barns: ['B1'] },
+    { id: 'wk02', g: 'week', f: 'week', name: 'Remove the manure - Barn 2', barns: ['B2'] },
+    { id: 'wk03', g: 'week', f: 'week', name: 'Remove the manure - Barn 3', barns: ['B3'] },
+    { id: 'wk04', g: 'week', f: 'week', name: 'Clean the manure scraper' },
+    { id: 'wk05', g: 'week', f: 'week', name: 'Mouse trap' },
+    { id: 'wk06', g: 'week', f: 'week', name: 'Check the mouse trap buckets in Barn 1', barns: ['B1'] },
+    { id: 'wk07', g: 'week', f: 'week', name: 'Clean up the manure around the posts' },
+    { id: 'bw01', g: 'fortnight', f: 'fortnight', name: 'Clean & lubricate chain - Barn 1', barns: ['B1'], old: ['w2'] },
+    { id: 'bw02', g: 'fortnight', f: 'fortnight', name: 'Clean & lubricate chain - Barn 2', barns: ['B2'], old: ['w2'] },
+    { id: 'bw03', g: 'fortnight', f: 'fortnight', name: 'Clean & lubricate chain - Barn 3', barns: ['B3'], old: ['w2'] },
+    { id: 'bw04', g: 'fortnight', f: 'fortnight', name: 'Clean floor in hallway (Free Run)', barns: ['B3'] },
+    { id: 'bw05', g: 'fortnight', f: 'fortnight', name: 'Check manure (flies)', old: ['w5', 's5'] },
+    { id: 'bw06', g: 'fortnight', f: 'fortnight', name: 'Change footbath (warm water & iodine)', old: ['w6'] },
+    { id: 'bw07', g: 'fortnight', f: 'fortnight', name: 'Check ammonia levels', nh3: true },
+    { id: 'bw08', g: 'fortnight', f: 'fortnight', name: 'Blow down / sweep Barn 1', barns: ['B1'], old: ['s3'] },
+    { id: 'bw09', g: 'fortnight', f: 'fortnight', name: 'Check ventilation fans - Barn 1 and Free Run', barns: ['B1', 'B3'], old: ['s6'] },
+    { id: 'bw10', g: 'fortnight', f: 'fortnight', name: 'Scrape beams - Barn 1', barns: ['B1'], old: ['s2'] },
+    { id: 'bw11', g: 'fortnight', f: 'fortnight', name: 'Sweep the roof of the nests (Free Run)', barns: ['B3'] },
+    { id: 'bw12', g: 'fortnight', f: 'fortnight', name: 'Inspect fly lights - manure area (Free Run and Barn 1)', barns: ['B1', 'B3'], old: ['s4'] },
+    { id: 'bw13', g: 'fortnight', f: 'fortnight', name: 'Washing the skidsteer', farm: true },
+    { id: 'mo01', g: 'month', f: 'month', name: 'Fill feeder corners w/ vegetable oil', old: ['w3'] },
+    { id: 'mo02', g: 'month', f: 'month', name: 'Check the cooling pads for leaks' }
+  ]
 };
 var FLY = ['Absent', 'Low', 'Moderate', 'High'];
 var MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
@@ -739,6 +881,37 @@ function lineStd(L, date) {
 function seasonFor(date) {
   var m = parseInt(date.slice(5, 7), 10);
   return CFG.seasons.winter.months.indexOf(m) >= 0 ? CFG.seasons.winter : CFG.seasons.summer;
+}
+function barn(id) { for (var i = 0; i < CFG.barns.length; i++) if (CFG.barns[i].id === id) return CFG.barns[i]; return null; }
+function barnStations(bid) { return CFG.stations.filter(function (s) { return s.barn === bid; }); }
+/* The jobs on a barn's activity log, in list order. */
+function barnTasks(bid) { return CFG.tasks.filter(function (t) { return t.farm || !t.barns || t.barns.indexOf(bid) >= 0; }); }
+/* Where a job is recorded for a barn: the barn's own record (FARM for a whole-farm job), the ammonia
+   readings of its stations, and the same job on the old per-station lists. */
+function taskUnit(t, bid) { return t.farm ? 'FARM' : bid; }
+function taskSources(t, bid) {
+  var out = [{ unit: taskUnit(t, bid), field: t.id }];
+  if (t.farm) return out;
+  barnStations(bid).forEach(function (s) {
+    if (t.nh3) out.push({ unit: s.id, field: 'nh3', num: true });
+    (t.old || []).forEach(function (f) { out.push({ unit: s.id, field: f, before: CFG.actFrom }); });
+  });
+  return out;
+}
+function taskState(t, bid, date) { return E.taskStatus(t.f, E.taskDone(db, taskSources(t, bid)), date, CFG.actFrom); }
+/* A barn with a bird count on file and no birds: its jobs can still be logged but are not due. */
+function barnEmpty(bid, date) { return E.birdsOf(db, barn(bid).lines, date) === 0; }
+/* How many jobs are due (today or overdue) on a barn's list. */
+function barnDue(bid, date) { if (barnEmpty(bid, date)) return 0; var n = 0; barnTasks(bid).forEach(function (t) { if (taskState(t, bid, date).state === 'due') n++; }); return n; }
+function taskText(t, s, date) {
+  var who = s.by ? ' by ' + s.by : '', nx = s.next ? ' - next due ' + niceDate(s.next) : '';
+  if (t.f === 'asneeded') return s.done ? 'Done' + who : 'Tick only when it happens' + (s.last ? ' - last ' + niceDate(s.last) : '');
+  if (t.f === 'day') return s.done ? 'Done' + who : 'Not done yet';
+  if (s.state === 'done') return 'Done' + who + nx;
+  var lastTxt = s.last ? 'last done ' + niceDate(s.last) + who : 'not recorded yet';
+  if (s.state === 'ok') return s.last && s.last >= CFG.actFrom ? 'Done ' + niceDate(s.last) + who + nx : 'Due by ' + niceDate(s.next) + ' - ' + lastTxt;
+  if (!s.next) return 'Due - ' + lastTxt;
+  return (s.overdue > 0 ? 'OVERDUE ' + s.overdue + (s.overdue === 1 ? ' day' : ' days') : 'Due today') + ' - ' + lastTxt;
 }
 function staffList() { var c = db.get('cfg', 'staff', ''); return c && c.list ? String(c.list).split(',') : []; }
 function quota() { var q = db.get('cfg', 'quota', '') || {}; return (E.isNum(q.base) || E.isNum(q.tapB) || E.isNum(q.sleeve)) ? { base: q.base || 0, tapB: q.tapB || 0, sleeve: q.sleeve || 0, total: (q.base || 0) + (q.tapB || 0) + (q.sleeve || 0) } : null; }
@@ -1069,7 +1242,7 @@ function viewToday(main) {
     var cls = s.empty ? 'empty' : ('stripe ' + (s.issues.length ? 'bad' : n === 4 ? 'ok' : n ? 'part' : ''));
     grid.appendChild(h('a', { class: 'card ' + cls, href: '#st-' + st.id }, [
       h('div', { class: 'hd' }, [h('h2', { text: st.name }), h('span', { class: 'sub', text: s.empty ? 'Empty' : (s.birds === null ? st.sub : fmt(s.birds) + ' birds') })]),
-      h('div', { class: 'chips' }, [chip('AM check', s.am), chip('PM check', s.pm), chip('Water', s.water), chip('Mortality', s.mort), chip('Min/max + flies', s.audit), chip('Tasks ' + s.tasks, s.tasks ? 'ok' : '')]),
+      h('div', { class: 'chips' }, [chip('AM check', s.am), chip('PM check', s.pm), chip('Water', s.water), chip('Mortality', s.mort), chip('Min/max + flies', s.audit), S.date < CFG.actFrom ? chip('Tasks ' + s.tasks, s.tasks ? 'ok' : '') : null]),
       s.issues.length ? h('div', { class: 'msg bad', text: s.issues.join(' . ') }) : null
     ]));
   });
@@ -1081,6 +1254,7 @@ function viewToday(main) {
     h('div', { class: 'chips' }, [chip(rows + ' of ' + need2 + ' rows entered', rows >= need2 && need2 ? 'ok' : rows ? 'part' : ''), rows ? chip('Production ' + pct(es.prod), 'ok') : null])
   ]);
   add(main, [h('div', { class: 'note', text: total ? (done + ' of ' + total + ' daily entries done across occupied stations.') : '' }), grid, h('h2', { text: 'Egg collection' }), h('div', { class: 'grid' }, eg)]);
+  if (S.date >= CFG.actFrom) add(main, [h('h2', { text: 'Activity log' }), h('div', { class: 'grid' }, CFG.barns.map(jobsTile))]);
 }
 
 /* ---------- STATION: everything for one walk-through on one screen */
@@ -1168,7 +1342,9 @@ function mortCard(st) {
   });
   return h('div', { class: 'card' }, kids);
 }
-function actCard(st) {
+/* ---------- ACTIVITY LOG. Before CFG.actFrom: the seasonal per-station list, kept so those days
+   can still be read and back-filled. From CFG.actFrom: one list per barn (see CFG.tasks). */
+function oldActCard(st) {
   var k = E.key('act', st.id, S.date), se = seasonFor(S.date);
   function st1() { stamp(k, 'by', 'tm'); }
   return h('div', { class: 'card' }, [
@@ -1176,6 +1352,66 @@ function actCard(st) {
     se.tasks.map(function (t) { return tog(k, t[0], t[1], st1); }),
     h('div', { class: 'row' }, [field('Ammonia (ppm)', numIn(k, 'nh3', { dec: true, max: 200, after: st1 })), field('Time completed', textIn(k, 'tm', { type: 'time' }))])
   ]);
+}
+function jobsTile(b) {
+  var ts = barnTasks(b.id), empty = barnEmpty(b.id, S.date), dn = 0, dd = 0, pd = 0, over = 0;
+  ts.forEach(function (t) {
+    var s = taskState(t, b.id, S.date);
+    if (t.f === 'day') { dn++; if (s.done) dd++; }
+    else if (s.state === 'due') { pd++; if (s.overdue > 0) over++; }
+  });
+  var cls = empty ? 'empty' : 'stripe ' + (over ? 'bad' : (pd || dd < dn) ? 'part' : 'ok');
+  return h('a', { class: 'card ' + cls, href: '#jobs-' + b.id }, [
+    h('div', { class: 'hd' }, [h('h2', { text: b.name }), h('span', { class: 'sub', text: empty ? 'Empty' : (pd ? pd + (pd === 1 ? ' job due' : ' jobs due') : 'Nothing due') })]),
+    h('div', { class: 'chips' }, empty ? [chip('No birds - jobs not counted', '')] : [chip('Daily ' + dd + ' of ' + dn, dd === dn ? 'ok' : dd ? 'part' : ''), pd - over > 0 ? chip(pd - over + ' due', 'part') : null, over ? chip(over + ' overdue', 'bad') : null])
+  ]);
+}
+function taskRow(t, bid, st) {
+  var k = E.key('act', taskUnit(t, bid), S.date), sub = h('small');
+  if (t.nh3) {
+    var sts = st ? [st] : barnStations(bid).filter(function (x) { return E.birdsOf(db, x.lines, S.date) !== 0 || E.isNum(val(E.key('act', x.id, S.date), 'nh3')); });
+    var box = h('div', { class: 'tog task', id: fid(E.key('act', bid, S.date), t.id) }, [h('i'), h('span', { class: 'grow' }, [h('b', { text: t.name }), sub,
+      h('div', { class: 'row' }, sts.map(function (x) { var kk = E.key('act', x.id, S.date); return field('Ammonia (ppm) - ' + x.name, numIn(kk, 'nh3', { dec: true, max: 200, after: function () { if (E.isNum(val(kk, 'nh3'))) stamp(kk, 'by', 'tm'); softPaint(); } })); }))])]);
+    live(function () { var s = taskState(t, bid, S.date); box.className = 'tog task' + (s.state === 'done' ? ' on' : (s.state === 'due' && !barnEmpty(bid, S.date) ? ' due' : '')); sub.textContent = (s.state === 'done' ? '' : 'Type a reading to tick this. ') + taskText(t, s, S.date); });
+    return box;
+  }
+  var b = h('button', { type: 'button', class: 'tog task', id: fid(k, t.id + (t.farm ? '_' + bid : '')) }, [h('i'), h('span', { class: 'grow' }, [h('b', { text: t.name + (t.farm ? ' (whole farm)' : '') }), sub])]);
+  function paint() { var s = taskState(t, bid, S.date); b.className = 'tog task' + (s.state === 'done' ? ' on' : (s.state === 'due' && t.f !== 'day' && !barnEmpty(bid, S.date) ? ' due' : '')); b.setAttribute('aria-pressed', s.done ? 'true' : 'false'); sub.textContent = taskText(t, s, S.date); }
+  b.addEventListener('click', function () { if (!needUser()) return; var on = !!val(k, t.id); setF(k, t.id, on ? null : S.user);
+    if (!on) { stamp(k, 'by'); setF(k, 'tm', nowTime()); }
+    else if (!CFG.tasks.some(function (x) { return !!val(k, x.id); })) setF(k, 'tm', null);
+    softPaint(); });
+  live(paint);
+  return b;
+}
+function softPaint() { LIVE.forEach(function (f) { try { f(); } catch (e) { } }); }
+function actCard(bid, st) {
+  var b = barn(bid), k = E.key('act', bid, S.date), ts = barnTasks(bid), kids = [];
+  kids.push(h('div', { class: 'hd' }, [h('h2', { text: 'Activity log - ' + b.name }), h('span', { class: 'sub', text: 'One list for the whole barn' })]));
+  kids.push(h('div', { class: 'note', text: (b.lines.length > 1 && st && barnStations(bid).length > 1 ? 'Shared by every line in ' + b.name + ': tick a job once, from any line. ' : '') + 'Weekly, 2-weekly and monthly jobs show when they were last done and when they are next due.' }));
+  if (barnEmpty(bid, S.date)) kids.push(h('div', { class: 'note', text: 'No birds in this barn on this day. Jobs can still be ticked but are not counted as due.' }));
+  CFG.actGroups.forEach(function (g) {
+    var gt = ts.filter(function (t) { return t.g === g[0]; }); if (!gt.length) return;
+    var cnt = h('span', { class: 'chip' });
+    live(function () {
+      var due = 0, dn = 0, n = 0; gt.forEach(function (t) { var s = taskState(t, bid, S.date); if (t.f === 'asneeded') return; n++; if (s.done) dn++; if (s.state === 'due') due++; });
+      if (barnEmpty(bid, S.date)) due = 0;
+      cnt.textContent = g[0] === 'day' ? dn + ' of ' + n + ' done' : (due ? due + ' due' : 'Nothing due'); cnt.className = 'chip ' + (g[0] === 'day' ? (dn === n ? 'ok' : dn ? 'part' : '') : (due ? 'part' : 'ok'));
+    });
+    kids.push(h('div', { class: 'bar' }, [h('h3', { class: 'grow', text: g[1] }), cnt]));
+    gt.forEach(function (t) { kids.push(taskRow(t, bid, st)); });
+  });
+  kids.push(h('div', { class: 'row' }, [field('Time of the last job ticked', textIn(k, 'tm', { type: 'time' }))]));
+  kids.push(field('Notes (maintenance done, emergencies, anything unusual)', textIn(k, 'c', { area: true, after: function () { setF(k, 'cby', val(k, 'c') ? S.user : null); } })));
+  return h('div', { class: 'card' }, kids);
+}
+function viewJobs(main, bid) {
+  var list = barn(bid) ? [barn(bid)] : CFG.barns;
+  add(main, [h('div', { class: 'bar' }, [h('a', { class: 'btn sm noprint', href: '#today', text: '< Rounds' }), h('h1', { class: 'grow', text: 'Activity log' })]), dateBar(route)]);
+  if (S.date !== today()) add(main, h('div', { class: 'past', text: 'You are looking at ' + niceDate(S.date) + '. Entries you make here are saved to that day.' }));
+  if (S.date < CFG.actFrom) { add(main, h('div', { class: 'card' }, [h('div', { class: 'note', text: 'Before ' + niceDate(CFG.actFrom) + ' the activity log was kept line by line. Open a line from the Rounds screen to see or fill in that day.' })])); return; }
+  add(main, h('div', { class: 'grid' }, list.map(function (b) { return actCard(b.id, null); })));
+  if (list.length === 1) add(main, h('div', { class: 'bar noprint' }, CFG.barns.filter(function (b) { return b.id !== bid; }).map(function (b) { return h('a', { class: 'btn sm', href: '#jobs-' + b.id, text: b.name }); })));
 }
 function feedCard(st) {
   var any = st.lines.some(function (L) { return !!db.get('feed', L, S.date); });
@@ -1197,7 +1433,7 @@ function viewStation(main, id) {
     h('div', { class: 'note', text: st.sub + (birds === null ? '' : ' - ' + fmt(birds) + ' birds') }),
     dateBar(route),
     S.date !== today() ? h('div', { class: 'past', text: 'Back-filling ' + niceDate(S.date) + '. Check the date before you type.' }) : null,
-    h('div', { class: 'grid' }, [waterCard(st), chkCard(st, 'a'), chkCard(st, 'p'), mortCard(st), actCard(st), feedCard(st)])
+    h('div', { class: 'grid' }, [waterCard(st), chkCard(st, 'a'), chkCard(st, 'p'), mortCard(st), S.date < CFG.actFrom ? oldActCard(st) : actCard(st.barn, st), feedCard(st)])
   ]);
   var idx = CFG.stations.indexOf(st), nx = CFG.stations[idx + 1];
   add(main, h('div', { class: 'bar noprint' }, [h('span', { class: 'grow note', text: 'Everything is saved as you type.' }), nx ? h('a', { class: 'btn pri', href: '#st-' + nx.id, text: 'Next: ' + nx.name + ' >' }) : h('a', { class: 'btn pri', href: '#today', text: 'Back to rounds' })]));
@@ -1454,8 +1690,15 @@ function reportStation(box, ym, st) {
     rr.push({ tot: true, c: ['Month', '', fmt(em.white), fmt(em.brown), fmt(em.total), pct(em.avgProd), '', '', fmt(em.total / 12, 0) + ' dozen'] });
     sect(box, 'Egg collection: ' + (li.alias || li.name), ['Day', '#Birds', '#White', '#Brown', '#Total', '#Production', '#Standard', 'By', 'Note'], rr);
   });
-  var se = seasonFor(ym + '-01'), ar = ds.map(function (d) { var r = db.get('act', st.id, d) || {}; return [+d.slice(8)].concat(se.tasks.map(function (t) { return r[t[0]] ? 'Done' : ''; })).concat([E.isNum(r.nh3) ? fmt(r.nh3, 1) : '', r.tm || '', r.by || '']); });
-  sect(box, 'Activity log (' + se.name.toLowerCase() + ')', ['Day'].concat(se.tasks.map(function (t) { return t[1]; })).concat(['#Ammonia ppm', 'Time', 'By']), ar, true);
+  if (ym + '-01' < CFG.actFrom) {
+    var se = seasonFor(ym + '-01'), ar = ds.map(function (d) { var r = db.get('act', st.id, d) || {}; return [+d.slice(8)].concat(se.tasks.map(function (t) { return r[t[0]] ? 'Done' : ''; })).concat([E.isNum(r.nh3) ? fmt(r.nh3, 1) : '', r.tm || '', r.by || '']); });
+    sect(box, 'Activity log (' + se.name.toLowerCase() + ')', ['Day'].concat(se.tasks.map(function (t) { return t[1]; })).concat(['#Ammonia ppm', 'Time', 'By']), ar, true);
+    if (E.addMonths(ym, 1) + '-01' > CFG.actFrom) box.appendChild(h('p', { class: 'note', text: 'From ' + niceDate(CFG.actFrom) + ' the jobs are kept on one list per barn. See the report "Activity log: jobs done, all barns".' }));
+  } else {
+    var nr = ds.map(function (d) { var r = db.get('act', st.id, d) || {}; return [+d.slice(8), E.isNum(r.nh3) ? fmt(r.nh3, 1) : '', E.isNum(r.nh3) ? (r.tm || '') : '', E.isNum(r.nh3) ? (r.by || '') : '']; });
+    sect(box, 'Ammonia readings', ['Day', '#Ammonia ppm', 'Time', 'By'], nr, true);
+    box.appendChild(h('p', { class: 'note', text: 'The jobs done in this barn are on the report "Activity log: jobs done, all barns".' }));
+  }
   st.lines.forEach(function (L) {
     var f = E.feedMonth(db, L, ym); if (!f.days && f.delivered === null) return;
     var fr = ds.map(function (d) { var r = db.get('feed', L, d) || {}, x = E.feedDay(db, L, d); return [+d.slice(8), E.isNum(r.bin) ? fmt(r.bin, 2) : '', E.isNum(r.i) ? fmt(r.i, 2) : '', x && x.gPerBird !== null ? fmt(x.gPerBird, 1) : '', E.isNum(r.del) ? fmt(r.del, 2) : '', r.ra || '']; });
@@ -1506,8 +1749,58 @@ function reportRounds(box, ym) {
     sect(box, st.name + ' (' + st.sub + '): morning and afternoon rounds', ['Date', 'AM time', 'AM by', '#AM temp C', '#Min C', 'AM flies', '#AM mort', 'AM recorded', 'PM time', 'PM by', '#PM temp C', '#Max C', 'PM flies', '#PM mort', 'PM recorded', '#Water meter', 'Status'], rows, true);
   });
 }
+/* ACTIVITY LOG REPORT: every job on every barn's list for the month, from CFG.actFrom on.
+   Daily jobs: who did them each day. Jobs that come round: the days they were done, the longest run
+   of days without them, and whether that is inside what the job allows. */
+var FREQ_NAME = { week: 'Weekly', fortnight: 'Every 2 weeks', month: 'Monthly' }, FREQ_ALLOW = { week: '7 days', fortnight: '14 days', month: 'one month' };
+function shortDay(d) { return MONTHS[+d.slice(5, 7) - 1].slice(0, 3) + ' ' + (+d.slice(8)); }
+function jobsPeriod(ym) { var ds = E.monthDates(ym), from = ds[0] < CFG.actFrom ? CFG.actFrom : ds[0], to = ds[ds.length - 1] > today() ? today() : ds[ds.length - 1]; return { from: from, to: to, ok: from <= to }; }
+function jobRows(ts, bid, P) {
+  return ts.filter(function (t) { return t.f !== 'day' && t.f !== 'asneeded'; }).map(function (t) {
+    var r = E.taskPeriod(t.f, E.taskDone(db, taskSources(t, bid)), P.from, P.to, null, CFG.actFrom), lim = FREQ_ALLOW[t.f];
+    return { t: t, r: r, c: [t.name, FREQ_NAME[t.f], { v: r.dates.map(function (d, i) { return shortDay(d) + (r.by[i] ? ' ' + r.by[i] : ''); }).join(', '), wrap: true }, r.dates.length, r.before ? shortDay(r.before) : '', { v: r.maxGap, flag: r.late }, { v: r.late ? (r.dates.length ? 'LATE: ' : 'NOT DONE: ') + r.maxGap + ' days without it, ' + lim + ' allowed' : (r.dates.length ? 'On time' : P.to < r.next ? 'Not due yet' : 'Due now'), flag: r.late, wrap: true }] };
+  });
+}
+var JOB_HEAD = ['Job', 'How often', 'Done on', '#Times', 'Last done before', '#Longest gap (days)', 'Status'];
+function reportJobs(box, ym) {
+  var P = jobsPeriod(ym);
+  if (!P.ok) { box.appendChild(h('p', { class: 'note', text: 'The barn activity log starts on ' + niceDate(CFG.actFrom) + ' ' + CFG.actFrom.slice(0, 4) + '. For earlier months the jobs are in each station\'s full monthly record.' })); return; }
+  var days = []; for (var d = P.from; d <= P.to; d = E.addDays(d, 1)) days.push(d);
+  var sum = [], T = { dd: 0, de: 0, on: 0, pn: 0 }, pages = [];
+  CFG.barns.forEach(function (b) {
+    var ts = barnTasks(b.id).filter(function (t) { return !t.farm; }), daily = ts.filter(function (t) { return t.g === 'day'; });
+    function exp(d) { return E.birdsOf(db, b.lines, d) !== 0; }
+    var per = daily.map(function (t) { return E.taskPeriod(t.f, E.taskDone(db, taskSources(t, b.id)), P.from, P.to, exp); });
+    var dd = 0, de = 0; per.forEach(function (r, i) { if (daily[i].f === 'day') { de += r.of; dd += r.of - r.missed.length; } });
+    var jr = jobRows(ts, b.id, P), late = jr.filter(function (x) { return x.r.late; });
+    T.dd += dd; T.de += de; T.on += jr.length - late.length; T.pn += jr.length;
+    sum.push([b.name, { v: dd + ' of ' + de, flag: dd < de }, de ? pct(dd / de, 0) : '-', { v: (jr.length - late.length) + ' of ' + jr.length, flag: late.length > 0 }, { v: late.map(function (x) { return x.t.name; }).join('; '), wrap: true, flag: late.length > 0 }]);
+    pages.push([b, daily, per, jr, exp]);
+  });
+  var fts = CFG.tasks.filter(function (t) { return t.farm; }), fr = jobRows(fts, 'FARM', P), flate = fr.filter(function (x) { return x.r.late; });
+  if (fr.length) { T.on += fr.length - flate.length; T.pn += fr.length; sum.push(['Whole farm', '', '', { v: (fr.length - flate.length) + ' of ' + fr.length, flag: flate.length > 0 }, { v: flate.map(function (x) { return x.t.name; }).join('; '), wrap: true, flag: flate.length > 0 }]); }
+  sum.push({ tot: true, c: ['All barns', T.dd + ' of ' + T.de, T.de ? pct(T.dd / T.de, 0) : '-', T.on + ' of ' + T.pn, ''] });
+  box.appendChild(h('div', { class: 'tiles' }, [tile('Daily jobs done', T.dd + ' of ' + T.de, T.de ? pct(T.dd / T.de, 0) : ''), tile('Weekly to monthly jobs on time', T.on + ' of ' + T.pn, ''), tile('Period', niceMonth(ym), shortDay(P.from) + ' to ' + shortDay(P.to))]));
+  sect(box, 'Summary by barn', ['Barn', '#Daily jobs done', '#Daily', '#Other jobs on time', 'Jobs running late'], sum);
+  box.appendChild(h('p', { class: 'note', text: 'Each barn has one list, ticked once for the barn. Daily jobs are expected every day the barn holds birds; the initials are of the person who ticked the job. A weekly job is due 7 days after it was last done, a 2-weekly job 14 days after, and a monthly job on the same day of the next month. A job is late when it went past its due date, the same test that shows OVERDUE on the screen. A job not yet done on this list, or last done on the old line-by-line list, is counted from ' + shortDay(CFG.actFrom) + ' ' + CFG.actFrom.slice(0, 4) + ', the day this list came into use. "Longest gap" is the longest run of days without the job. "Last done before" is the last time before this period and may show a day from the old list. Scheduled maintenance and emergency problems are logged when they happen and are never counted as missed.' }));
+  pages.forEach(function (x) {
+    var b = x[0], daily = x[1], per = x[2], jr = x[3], exp = x[4];
+    var done = daily.map(function (t) { var m = {}; E.taskDone(db, taskSources(t, b.id)).forEach(function (e) { m[e[0]] = e[1] || 'Done'; }); return m; });
+    var rows = days.map(function (d) {
+      var e = exp(d);
+      return [niceDate(d)].concat(daily.map(function (t, i) { return done[i][d] ? done[i][d] : (t.f === 'day' && e ? { v: 'no', flag: true } : ''); })).concat([e ? '' : 'No birds']);
+    });
+    rows.push({ tot: true, c: ['Period'].concat(daily.map(function (t, i) { return t.f === 'day' ? (per[i].of - per[i].missed.length) + ' of ' + per[i].of : per[i].dates.length + (per[i].dates.length === 1 ? ' time' : ' times'); })).concat(['']) });
+    sect(box, b.name + ': daily jobs', ['Date'].concat(daily.map(function (t) { return t.name + (t.f === 'asneeded' ? ' (as needed)' : ''); })).concat(['']), rows, true);
+    sect(box, b.name + ': weekly, 2-weekly and monthly jobs', JOB_HEAD, jr.map(function (r) { return r.c; }));
+  });
+  if (fr.length) sect(box, 'Whole farm: jobs', JOB_HEAD, fr.map(function (r) { return r.c; }), true);
+  var notes = [];
+  days.forEach(function (d) { CFG.barns.forEach(function (b) { var r = db.get('act', b.id, d); if (r && r.c) notes.push([niceDate(d), b.name, r.cby || '', { v: r.c, wrap: true }]); }); });
+  if (notes.length) sect(box, 'Notes', ['Date', 'Barn', 'By', 'Note'], notes);
+}
 function viewReports(main) {
-  var sel = h('select', { id: 'rpt_scope', class: 'in', onchange: function () { S.rptScope = sel.value; route(); } }, [h('option', { value: 'farm', text: 'Whole farm summary' }), h('option', { value: 'rounds', text: 'Audit record: morning and afternoon rounds, all stations' })].concat(CFG.stations.map(function (s) { return h('option', { value: s.id, text: s.name + ' - full monthly record' }); })));
+  var sel = h('select', { id: 'rpt_scope', class: 'in', onchange: function () { S.rptScope = sel.value; route(); } }, [h('option', { value: 'farm', text: 'Whole farm summary' }), h('option', { value: 'rounds', text: 'Audit record: morning and afternoon rounds, all stations' }), h('option', { value: 'jobs', text: 'Activity log: jobs done, all barns' })].concat(CFG.stations.map(function (s) { return h('option', { value: s.id, text: s.name + ' - full monthly record' }); })));
   sel.value = S.rptScope;
   add(main, h('div', { class: 'card noprint' }, [
     h('h1', { text: 'Monthly reports' }),
@@ -1522,9 +1815,9 @@ function viewReports(main) {
   ]));
   RPT_ROWS = [];
   var st = station(S.rptScope), box = h('div', { class: 'card rpt' });
-  box.appendChild(h('div', { class: 'rpt-head' }, [h('div', { class: 'logo' }, h('img', { src: LOGO, alt: 'Daybreak Farms' })), h('div', null, [h('h1', { text: (st ? st.name + ' monthly record' : S.rptScope === 'rounds' ? 'Daily rounds audit record' : 'Farm monthly summary') + ' - ' + niceMonth(S.rptMonth) }), h('div', { class: 'note', text: CFG.farm + (st ? ' - ' + st.sub : '') + ' - printed ' + today() + (S.user ? ' by ' + S.user : '') })])]));
-  if (st) reportStation(box, S.rptMonth, st); else if (S.rptScope === 'rounds') reportRounds(box, S.rptMonth); else reportFarm(box, S.rptMonth);
-  try { document.title = 'Daybreak ' + (st ? st.name + ' record' : S.rptScope === 'rounds' ? 'rounds audit record' : 'farm summary') + ' ' + S.rptMonth; } catch (e) { }
+  box.appendChild(h('div', { class: 'rpt-head' }, [h('div', { class: 'logo' }, h('img', { src: LOGO, alt: 'Daybreak Farms' })), h('div', null, [h('h1', { text: (st ? st.name + ' monthly record' : S.rptScope === 'rounds' ? 'Daily rounds audit record' : S.rptScope === 'jobs' ? 'Activity log record' : 'Farm monthly summary') + ' - ' + niceMonth(S.rptMonth) }), h('div', { class: 'note', text: CFG.farm + (st ? ' - ' + st.sub : '') + ' - printed ' + today() + (S.user ? ' by ' + S.user : '') })])]));
+  if (st) reportStation(box, S.rptMonth, st); else if (S.rptScope === 'rounds') reportRounds(box, S.rptMonth); else if (S.rptScope === 'jobs') reportJobs(box, S.rptMonth); else reportFarm(box, S.rptMonth);
+  try { document.title = 'Daybreak ' + (st ? st.name + ' record' : S.rptScope === 'rounds' ? 'rounds audit record' : S.rptScope === 'jobs' ? 'activity log record' : 'farm summary') + ' ' + S.rptMonth; } catch (e) { }
   box.appendChild(h('div', { class: 'sig' }, [h('span', { text: 'Reviewed by (name)' }), h('span', { text: 'Signature' }), h('span', { text: 'Date' })]));
   main.appendChild(box);
 }
@@ -1658,6 +1951,7 @@ function viewSizing(main) {
 function viewMore(main) {
   add(main, [h('h1', { text: 'More' }), h('div', { class: 'grid' }, [
     ['#flocks', 'Flock planner', 'Bird counts, placements and moves, quota, ages and kill dates'],
+    ['#jobs', 'Activity log', 'Daily, weekly, 2-weekly and monthly jobs for every barn'],
     ['#maint', 'Maintenance record', 'Report a problem, log a repair with photos, supervisor sign-off'],
     ['#sizing', 'Egg sizing', 'Grading results by line and ration'],
     ['#reports', 'Monthly reports', 'Print or save as PDF, download CSV'],
@@ -1703,6 +1997,7 @@ function route() {
   else if (name === 'sizing') viewSizing(main);
   else if (name === 'setup') viewSetup(main);
   else if (name === 'more') viewMore(main);
+  else if (top === 'jobs') { top = 'today'; viewJobs(main, name.slice(5)); }
   else { top = 'today'; viewToday(main); }
   var on = top === 'st' ? 'today' : (['flocks', 'maint', 'sizing', 'setup'].indexOf(top) >= 0 ? 'more' : top);
   Array.prototype.forEach.call($('nav').children, function (a) { a.className = a.getAttribute('data-n') === on ? 'on' : ''; });
